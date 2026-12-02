@@ -98,7 +98,11 @@ object RedisConnection{
         .to(Chunk)
 
       request.timeoutTo(redisRequestTimeout, Defer[F].defer(Temporal[F].raiseError[Chunk[Resp]](RedisError.RedisRequestTimeoutException(redisRequestTimeout))))
-        .onError{ case _ => removeConnection }
+        // Also on cancellation: the request may be written with its reply still unread on the socket
+        .guaranteeCase{
+          case Outcome.Succeeded(_) => Applicative[F].unit
+          case _ => removeConnection
+        }
     }
   }
 
@@ -681,7 +685,16 @@ object RedisConnection{
           .withMaxPerKey(Function.const(maxTotal)).build
 
         // Cluster Topology Acquisition and Management
-        sockets <- Resource.eval(keypool.take((host, port)).map(_.value).map(DirectConnection(_, commandTimeout, redisRequestTimeout)).use(ClusterCommands.clusterslots[Redis[F, *]].run(_)))
+        // A pooled socket goes back to the pool only if CLUSTER SLOTS completes, so no unread reply is left on it
+        clusterSlotsFrom = (hostPort: (Host, Port)) =>
+          keypool.take(hostPort).use(m =>
+            ClusterCommands.clusterslots[Redis[F, *]].run(DirectConnection(m.value, commandTimeout, redisRequestTimeout))
+              .guaranteeCase{
+                case Outcome.Succeeded(_) => Applicative[F].unit
+                case _ => m.canBeReused.set(Reusable.DontReuse)
+              }
+          )
+        sockets <- Resource.eval(clusterSlotsFrom((host, port)))
         now <- Resource.eval(Temporal[F].realTime.map(_.toMillis))
         refreshLock <- Resource.eval(Semaphore[F](1L))
         refTopology <- Resource.eval(Ref[F].of((sockets, now)))
@@ -699,9 +712,7 @@ object RedisConnection{
           .flatMap{
             case ((_, setAt), now) if setAt >= (now - cacheTopologySeconds.toMillis) => Applicative[F].unit
             case ((l, _), _) => 
-              val nelActions: NonEmptyList[F[ClusterSlots]] = l.map{ case (host, port) => 
-                keypool.take((host, port)).map(_.value).map(DirectConnection(_, commandTimeout, redisRequestTimeout)).use(ClusterCommands.clusterslots[Redis[F, *]].run(_))
-              }
+              val nelActions: NonEmptyList[F[ClusterSlots]] = l.map(clusterSlotsFrom)
               raceNThrowFirst(nelActions)
                 .flatMap(s => Clock[F].realTime.map(_.toMillis).flatMap(now => refTopology.set((s,now))))
           }
